@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>CallOverDB</title>
+</head>
+<body>
+  <h1>CallOverDB</h1>
+  <p>Room: <strong id="room-id">—</strong></p>
+  <p>Status: <span id="status">Connecting…</span></p>
+
+  <div>
+    <h3>You</h3>
+    <video id="local-video" autoplay muted playsinline style="width:200px;"></video>
+  </div>
+
+  <div id="remote-container">
+    <!-- Remote videos will be added here dynamically -->
+  </div>
+
+  <script>
+    const CHUNK_DURATION_MS = 250;
+
+    // ---- State ----
+    const roomId = window.location.pathname.replace(/^\//, "");
+    let ws;
+    let myParticipantId = null;
+    let mediaRecorder = null;
+    let localStream = null;
+    let chunkIndex = 0;
+    let currentMimeType = null;
+    let recorderGeneration = 0; // guards against stale recorder callbacks
+
+    // Remote peers: participantId -> { video, container, mediaSource, sourceBuffer, queue[] }
+    const peers = new Map();
+
+    // ---- UI helpers ----
+    const $ = (id) => document.getElementById(id);
+    $("room-id").textContent = roomId;
+
+    function setStatus(text) {
+      $("status").textContent = text;
+    }
+
+    // ---- Peer video management ----
+    function getOrCreatePeerVideo(participantId) {
+      if (peers.has(participantId)) return peers.get(participantId);
+
+      const container = document.createElement("div");
+      const label = document.createElement("h3");
+      label.textContent = "Peer " + participantId.slice(0, 6);
+      const video = document.createElement("video");
+      video.autoplay = true;
+      video.playsinline = true;
+      container.appendChild(label);
+      container.appendChild(video);
+      $("remote-container").appendChild(container);
+
+      const peer = {
+        video,
+        container,
+        mediaSource: null,
+        sourceBuffer: null,
+        queue: [],
+      };
+      peers.set(participantId, peer);
+      return peer;
+    }
+
+    function removePeerVideo(participantId) {
+      const peer = peers.get(participantId);
+      if (peer) {
+        peer.container.remove();
+        if (peer.mediaSource && peer.mediaSource.readyState === "open") {
+          try { peer.mediaSource.endOfStream(); } catch(e) {}
+        }
+        peers.delete(participantId);
+      }
+    }
+
+    // Tear down an existing MediaSource for a peer (used when a fresh stream starts)
+    function resetPeerMediaSource(peer) {
+      if (peer.mediaSource && peer.mediaSource.readyState === "open") {
+        try { peer.mediaSource.endOfStream(); } catch(e) {}
+      }
+      peer.mediaSource = null;
+      peer.sourceBuffer = null;
+      peer.queue = [];
+    }
+
+    // ---- MediaSource playback ----
+    function initPeerMediaSource(peer, mimeType) {
+      resetPeerMediaSource(peer);
+
+      peer.mediaSource = new MediaSource();
+      peer.video.src = URL.createObjectURL(peer.mediaSource);
+
+      peer.mediaSource.addEventListener("sourceopen", () => {
+        try {
+          peer.sourceBuffer = peer.mediaSource.addSourceBuffer(mimeType);
+          peer.sourceBuffer.mode = "sequence";
+
+          peer.sourceBuffer.addEventListener("updateend", () => {
+            flushQueue(peer);
+          });
+
+          // Flush any chunks that queued while waiting for sourceopen
+          flushQueue(peer);
+        } catch (e) {
+          console.error("Failed to create SourceBuffer:", e);
+        }
+      });
+    }
+
+    function flushQueue(peer) {
+      if (!peer.sourceBuffer || peer.sourceBuffer.updating || peer.queue.length === 0) return;
+      // Safety: make sure MediaSource is still open
+      if (!peer.mediaSource || peer.mediaSource.readyState !== "open") return;
+
+      const chunk = peer.queue.shift();
+      try {
+        peer.sourceBuffer.appendBuffer(chunk);
+      } catch (e) {
+        console.error("appendBuffer error:", e);
+      }
+    }
+
+    function handleChunk(participantId, mimeType, base64Data, chunkIdx) {
+      const peer = getOrCreatePeerVideo(participantId);
+
+      const raw = atob(base64Data);
+      const array = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) array[i] = raw.charCodeAt(i);
+
+      // chunkIndex 0 = new stream with fresh init segment
+      if (chunkIdx === 0) {
+        // Create a brand new MediaSource for this stream
+        initPeerMediaSource(peer, mimeType);
+        peer.queue.push(array.buffer);
+        flushQueue(peer);
+        return;
+      }
+
+      // If we don't have a MediaSource yet, we missed chunk 0 — discard
+      if (!peer.mediaSource) {
+        return;
+      }
+
+      peer.queue.push(array.buffer);
+      flushQueue(peer);
+    }
+
+    // ---- WebSocket ----
+    function connectWS() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(proto + "//" + location.host + "/ws/" + roomId);
+
+      ws.addEventListener("open", () => setStatus("Connected — waiting for camera…"));
+
+      ws.addEventListener("message", (event) => {
+        const msg = JSON.parse(event.data);
+
+        switch (msg.type) {
+          case "welcome":
+            myParticipantId = msg.participantId;
+            setStatus("Joined as " + myParticipantId.slice(0, 6));
+            // Create placeholders for existing peers (they'll restart their stream)
+            if (msg.existingPeers) {
+              for (const pid of msg.existingPeers) {
+                getOrCreatePeerVideo(pid);
+              }
+            }
+            startCamera();
+            break;
+
+          case "peer-joined":
+            console.log("Peer joined:", msg.participantId);
+            getOrCreatePeerVideo(msg.participantId);
+            break;
+
+          case "peer-left":
+            console.log("Peer left:", msg.participantId);
+            removePeerVideo(msg.participantId);
+            break;
+
+          case "restart-stream":
+            // A new peer joined — restart recorder so they get our init segment
+            console.log("Restarting stream for new peer");
+            restartRecorder();
+            break;
+
+          case "chunk":
+            handleChunk(msg.participantId, msg.mimeType, msg.data, msg.chunkIndex);
+            break;
+        }
+      });
+
+      ws.addEventListener("close", () => setStatus("Disconnected — reload to reconnect"));
+      ws.addEventListener("error", (err) => console.error("WebSocket error:", err));
+    }
+
+    // ---- Camera / MediaRecorder ----
+    async function startCamera() {
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        $("local-video").srcObject = localStream;
+
+        currentMimeType = [
+          "video/webm;codecs=vp8,opus",
+          "video/webm;codecs=vp9,opus",
+          "video/webm",
+        ].find((m) => MediaRecorder.isTypeSupported(m));
+
+        if (!currentMimeType) {
+          setStatus("Error: No supported recording mimeType found");
+          return;
+        }
+
+        console.log("Recording with mimeType:", currentMimeType);
+        startRecorder();
+        setStatus("Live — streaming to room " + roomId);
+      } catch (err) {
+        console.error("Camera error:", err);
+        setStatus("Error: Could not access camera/mic");
+      }
+    }
+
+    function startRecorder() {
+      chunkIndex = 0;
+      const gen = ++recorderGeneration;
+
+      mediaRecorder = new MediaRecorder(localStream, {
+        mimeType: currentMimeType,
+        videoBitsPerSecond: 500_000,
+      });
+
+      mediaRecorder.ondataavailable = async (e) => {
+        // If a newer recorder has started, discard this stale event
+        if (gen !== recorderGeneration) return;
+        if (e.data.size === 0) return;
+        const buffer = await e.data.arrayBuffer();
+        const base64 = arrayBufferToBase64(buffer);
+
+        if (ws.readyState === 1) {
+          ws.send(JSON.stringify({
+            type: "chunk",
+            chunkIndex: chunkIndex++,
+            mimeType: currentMimeType,
+            data: base64,
+          }));
+        }
+      };
+
+      mediaRecorder.start(CHUNK_DURATION_MS);
+    }
+
+    function restartRecorder() {
+      if (!localStream || !currentMimeType) return;
+      if (mediaRecorder) {
+        // Detach handler BEFORE stopping so the final dataavailable event is ignored
+        mediaRecorder.ondataavailable = null;
+        if (mediaRecorder.state !== "inactive") {
+          mediaRecorder.stop();
+        }
+      }
+      // Create a brand new MediaRecorder so chunk 0 has a fresh init segment
+      startRecorder();
+    }
+
+    function arrayBufferToBase64(buffer) {
+      let binary = "";
+      const bytes = new Uint8Array(buffer);
+      for (let i = 0; i < bytes.byteLength; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      return btoa(binary);
+    }
+
+    // ---- Boot ----
+    connectWS();
+  </script>
+</body>
+</html>
