@@ -7,6 +7,7 @@
 <body>
   <h1>CallOverDB</h1>
   <p>Room: <strong id="room-id">—</strong></p>
+  <p>Share this link for other participants to join: <a id="room-link" href="#">-</a></p>
   <p>Status: <span id="status">Connecting…</span></p>
 
   <div>
@@ -37,7 +38,9 @@
     // ---- UI helpers ----
     const $ = (id) => document.getElementById(id);
     $("room-id").textContent = roomId;
-
+    $("room-link").href = `${location.origin}/${roomId}`;
+    $("room-link").textContent = `${location.origin}/${roomId}`;
+    
     function setStatus(text) {
       $("status").textContent = text;
     }
